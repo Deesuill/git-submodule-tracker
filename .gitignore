@@ -1,0 +1,16 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+
+# Repository cache
+cache/
+
+# Private repository configuration
+config/private_config.json
+
+# Temporary Excel files
+~$*.xlsx
+
+# Environment variables
+.env
