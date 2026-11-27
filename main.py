@@ -7,6 +7,7 @@ from services.git_service import GitService, GitServiceError
 
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_FILE = BASE_DIR / "config" / "repositories.xlsx"
+CLIENT_CACHE = BASE_DIR / "cache" / "clients"
 
 
 def select_option(title: str, options: list[str]) -> int:
@@ -31,12 +32,14 @@ def select_option(title: str, options: list[str]) -> int:
 
 
 def main():
+
     print("Git Submodule Tracker")
     print("=" * 70)
 
     try:
+
         excel_service = ExcelService(CONFIG_FILE)
-        git_service = GitService()
+        git_service = GitService(timeout=300)
 
         clients = [
             repository
@@ -50,59 +53,146 @@ def main():
             if repository.enabled
         ]
 
-        print(f"\nEnabled clients: {len(clients)}")
-        print(f"Enabled tracked repositories: {len(tracked)}")
-
-        if not tracked:
-            print("No enabled tracked repositories found.")
+        if not clients:
+            print("No enabled client repositories.")
             return
 
-        repository_index = select_option(
+        if not tracked:
+            print("No enabled tracked repositories.")
+            return
+
+        # Select tracked repository
+
+        tracked_index = select_option(
             "SELECT TRACKED REPOSITORY",
             [repository.name for repository in tracked],
         )
 
-        repository = tracked[repository_index]
+        tracked_repository = tracked[tracked_index]
 
-        print(f"\nRepository: {repository.name}")
-        print(f"SSH URL: {repository.ssh_url}")
-
-        print("\nRetrieving remote branches...")
-
-        branches = git_service.get_remote_branches(
-            repository.ssh_url
+        tracked_branches = git_service.get_remote_branches(
+            tracked_repository.ssh_url
         )
 
-        if not branches:
-            print("No branches found.")
+        if not tracked_branches:
+            print("No tracked branches found.")
             return
 
-        branch_names = list(branches.keys())
+        tracked_branch_names = list(tracked_branches)
 
-        branch_index = select_option(
-            "SELECT BRANCH",
-            branch_names,
+        tracked_branch_index = select_option(
+            "SELECT TRACKED BRANCH",
+            tracked_branch_names,
         )
 
-        selected_branch = branch_names[branch_index]
+        tracked_branch = tracked_branch_names[
+            tracked_branch_index
+        ]
+
+        # Select client repository
+
+        client_index = select_option(
+            "SELECT CLIENT REPOSITORY",
+            [repository.name for repository in clients],
+        )
+
+        client_repository = clients[client_index]
+
+        # Prepare client cache
+
+        print("\nPreparing client repository...")
+
+        repo_path = git_service.prepare_client_repository(
+            client_repository.ssh_url,
+            CLIENT_CACHE,
+        )
+
+        # Select client branch
+
+        client_branches = git_service.get_cached_branches(
+            repo_path
+        )
+
+        if not client_branches:
+            print("No client branches found.")
+            return
+
+        client_branch_names = list(client_branches)
+
+        client_branch_index = select_option(
+            "SELECT CLIENT BRANCH",
+            client_branch_names,
+        )
+
+        client_branch = client_branch_names[
+            client_branch_index
+        ]
+
+        # Detect matching submodules
+
+        print("\nSearching for matching submodules...")
+
+        matches = git_service.find_matching_submodules(
+            repo_path=repo_path,
+            client_url=client_repository.ssh_url,
+            branch=client_branch,
+            tracked_url=tracked_repository.ssh_url,
+        )
 
         latest_commit = git_service.get_latest_commit(
-            repository.ssh_url,
-            selected_branch,
+            tracked_repository.ssh_url,
+            tracked_branch,
         )
 
-        print("\nTRACKED REPOSITORY INFORMATION")
+        # Display results
+
+        print("\nSCAN RESULTS")
         print("=" * 70)
-        print(f"Repository: {repository.name}")
-        print(f"Branch: {selected_branch}")
+
+        print(f"Client: {client_repository.name}")
+        print(f"Client branch: {client_branch}")
+        print(f"Tracked repository: {tracked_repository.name}")
+        print(f"Tracked branch: {tracked_branch}")
         print(f"Latest commit: {latest_commit}")
-        print(f"Short commit: {latest_commit[:7]}")
+
+        if not matches:
+            print("\nNo matching submodules found.")
+            return
+
+        print(f"\nMatching submodules: {len(matches)}")
+
+        for submodule in matches:
+
+            print("-" * 70)
+
+            print(f"Name: {submodule.name}")
+            print(f"Path: {submodule.path}")
+            print(f"URL: {submodule.url}")
+            print(
+                f"Configured branch: "
+                f"{submodule.branch or 'Not specified'}"
+            )
+            print(
+                f"Pinned commit: "
+                f"{submodule.commit_hash or 'Not found'}"
+            )
+
+            if not submodule.commit_hash:
+                status = "UNKNOWN"
+
+            elif submodule.commit_hash == latest_commit:
+                status = "UP TO DATE"
+
+            else:
+                status = "DIFFERENT COMMIT"
+
+            print(f"Status: {status}")
 
     except GitServiceError as error:
         print(f"\nGit error: {error}")
 
     except (FileNotFoundError, ValueError, OSError) as error:
-        print(f"\nConfiguration error: {error}")
+        print(f"\nApplication error: {error}")
 
     except (KeyboardInterrupt, EOFError):
         print("\nOperation cancelled.")
