@@ -11,6 +11,7 @@ config/private_config.json
 
 # Temporary Excel files
 ~$*.xlsx
+config/repositories.xlsx
 
 # Environment variables
 .env
