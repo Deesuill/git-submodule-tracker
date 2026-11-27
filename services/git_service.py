@@ -7,6 +7,7 @@ import subprocess
 from urllib.parse import urlsplit
 from models.submodule import Submodule
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 class GitServiceError(Exception):
     pass
@@ -20,8 +21,10 @@ class GitService:
 
         env = os.environ.copy()
         env["GIT_TERMINAL_PROMPT"] = "0"
-        env["GIT_SSH_COMMAND"] = ("ssh -o BatchMode=yes -o ConnectTimeout=15")
-
+        env.setdefault(
+            "GIT_SSH_COMMAND",
+            "ssh -o BatchMode=yes -o ConnectTimeout=15",
+        )
         try:
             result = subprocess.run(command, cwd=cwd, capture_output=True, text=True, timeout=self.timeout, env=env, check=True)
             return result.stdout.strip()
@@ -99,55 +102,47 @@ class GitService:
 
         return (Path(cache_dir) / organization / f"{repository}.git")
 
-    def prepare_client_repository(self, ssh_url: str, cache_dir: str | Path,) -> Path:
-        repo_path = self.get_cache_path(ssh_url, cache_dir).resolve()
+    
+    def prepare_client_repository(
+        self,
+        ssh_url: str,
+        cache_dir: str | Path,
+    ) -> Path:
 
-        if not repo_path.exists():
-            repo_path.parent.mkdir(parents=True, exist_ok=True)
+        return self._prepare_repository(
+            ssh_url=ssh_url,
+            cache_dir=cache_dir,
+            shallow=True,
+        )
 
-            print(f"Creating cache: {repo_path.name}")
 
-            self._run_git([
-                "clone",
-                "--bare",
-                "--depth=1",
-                "--filter=blob:none",
-                "--no-single-branch",
-                "--no-tags",
-                "--",
-                ssh_url,
-                str(repo_path),
-            ])
-        else:
-            print(f"Updating cache: {repo_path.name}")
+    
+    def get_cached_branches(
+        self,
+        repo_path: str | Path,
+    ) -> dict[str, str]:
 
-            self._run_git([
-                "-C", str(repo_path),
-                "fetch",
-                "--prune",
-                "--depth=1",
-                "--filter=blob:none",
-                "--no-tags",
-                "--no-recurse-submodules",
-                "origin",
-                "+refs/heads/*:refs/heads/*",
-            ])
-        return repo_path
-
-    def get_cached_branches(self, repo_path: str | Path) -> dict[str, str]:
         output = self._run_git([
             "-C", str(repo_path),
             "for-each-ref",
-            "--format=%(objectname)%09%(refname:short)",
+            "--format=%(objectname)%09%(refname)",
             "refs/heads/",
         ])
 
         branches = {}
 
         for line in output.splitlines():
-            commit_hash, branch = line.split("\t", 1)
+
+            commit_hash, reference = line.split("\t", 1)
+
+            branch = reference.removeprefix(
+                "refs/heads/"
+            )
+
             branches[branch] = commit_hash
+
         return dict(sorted(branches.items()))
+
 
     def get_submodule_commit(self, repo_path: str | Path, branch: str, submodule_path: str,) -> str | None:
         output = self._run_git([
@@ -242,37 +237,19 @@ class GitService:
                 matching.append(submodule)
         return matching
 
-    def prepare_tracked_repository(self, ssh_url: str, cache_dir: str | Path) -> Path:
-        repo_path = self.get_cache_path(ssh_url, cache_dir).resolve()
+    
+    def prepare_tracked_repository(
+        self,
+        ssh_url: str,
+        cache_dir: str | Path,
+    ) -> Path:
 
-        if not repo_path.exists():
-            repo_path.parent.mkdir(parents=True, exist_ok=True)
+        return self._prepare_repository(
+            ssh_url=ssh_url,
+            cache_dir=cache_dir,
+            shallow=False,
+        )
 
-            print(f"Creating tracked cache: {repo_path.name}")
-
-            self._run_git([
-                "clone",
-                "--bare",
-                "--filter=blob:none",
-                "--no-tags",
-                "--",
-                ssh_url,
-                str(repo_path),
-            ])
-        else:
-            print(f"Updating tracked cache: {repo_path.name}")
-
-            self._run_git([
-                "-C", str(repo_path),
-                "fetch",
-                "--prune",
-                "--filter=blob:none",
-                "--no-tags",
-                "--no-recurse-submodules",
-                "origin",
-                "+refs/heads/*:refs/heads/*",
-            ])
-        return repo_path
 
     def get_cached_commit(self, repo_path: str | Path, branch: str,) -> str:
         return self._run_git([
@@ -305,3 +282,150 @@ class GitService:
 
         ahead, behind = map(int, output.split())
         return ahead, behind
+
+    def _prepare_repository(
+        self,
+        ssh_url: str,
+        cache_dir: str | Path,
+        shallow: bool,
+    ) -> Path:
+
+        repo_path = self.get_cache_path(
+            ssh_url,
+            cache_dir,
+        ).resolve()
+
+        repo_path.parent.mkdir(
+            parents=True,
+            exist_ok=True,
+        )
+
+        clone_options = [
+            "--bare",
+            "--filter=blob:none",
+            "--no-tags",
+        ]
+
+        fetch_options = [
+            "--prune",
+            "--filter=blob:none",
+            "--no-tags",
+            "--no-recurse-submodules",
+        ]
+
+        if shallow:
+
+            clone_options.extend([
+                "--depth=1",
+                "--no-single-branch",
+            ])
+
+            fetch_options.append("--depth=1")
+
+        if not repo_path.exists():
+
+            print(f"Creating cache: {repo_path}")
+
+            with TemporaryDirectory(
+                prefix=".clone-",
+                dir=repo_path.parent,
+            ) as temp_dir:
+
+                temp_repo = Path(temp_dir) / "repository.git"
+
+                self._run_git([
+                    "clone",
+                    *clone_options,
+                    "--",
+                    ssh_url,
+                    str(temp_repo),
+                ])
+
+                self._validate_cache(
+                    temp_repo,
+                    ssh_url,
+                    shallow,
+                )
+
+                temp_repo.rename(repo_path)
+
+        else:
+
+            self._validate_cache(
+                repo_path,
+                ssh_url,
+                shallow,
+            )
+
+            print(f"Updating cache: {repo_path}")
+
+            self._run_git([
+                "-C", str(repo_path),
+                "fetch",
+                *fetch_options,
+                "origin",
+                "+refs/heads/*:refs/heads/*",
+            ])
+
+        return repo_path
+
+    def _validate_cache(
+        self,
+        repo_path: Path,
+        ssh_url: str,
+        shallow: bool,
+    ):
+
+        try:
+
+            is_bare = self._run_git([
+                "-C", str(repo_path),
+                "rev-parse",
+                "--is-bare-repository",
+            ])
+
+            if is_bare != "true":
+
+                raise GitServiceError(
+                    "Cache is not a bare Git repository."
+                )
+
+            origin_url = self._run_git([
+                "-C", str(repo_path),
+                "config",
+                "--get",
+                "remote.origin.url",
+            ])
+
+            if (
+                self.normalize_url(origin_url)
+                != self.normalize_url(ssh_url)
+            ):
+
+                raise GitServiceError(
+                    "Cache origin does not match "
+                    "the configured repository."
+                )
+
+            if not shallow:
+
+                is_shallow = self._run_git([
+                    "-C", str(repo_path),
+                    "rev-parse",
+                    "--is-shallow-repository",
+                ])
+
+                if is_shallow == "true":
+
+                    raise GitServiceError(
+                        "Tracked repository cache is shallow. "
+                        "Full commit history is required."
+                    )
+
+        except GitServiceError as error:
+
+            raise GitServiceError(
+                f"Invalid repository cache: {repo_path}\n"
+                f"Reason: {error}\n"
+                "Remove this cache directory and retry."
+            ) from error

@@ -1,4 +1,3 @@
-
 from pathlib import Path
 
 from models.repository import Repository
@@ -6,9 +5,11 @@ from models.submodule import Submodule
 from models.scan_result import ScanResult, ScanStatus
 from services.git_service import GitService, GitServiceError
 from collections import Counter
+from collections.abc import Callable
+
+ProgressCallback = Callable[[int, int, str], None]
 
 class TrackerService:
-
     def __init__(
         self,
         git_service: GitService,
@@ -230,14 +231,36 @@ class TrackerService:
 
             return [result]
 
-    def scan_client(self, client: Repository, tracked: Repository, tracked_branch: str, tracked_repo_path: Path) -> list[ScanResult]:
+    
+    def scan_client(
+        self,
+        client: Repository,
+        tracked: Repository,
+        tracked_branch: str,
+        tracked_repo_path: Path,
+        on_progress: Callable[[str], None] | None = None,
+    ) -> list[ScanResult]:
+
         results = []
 
+        def report(message: str):
+            if on_progress:
+                on_progress(message)
+
         try:
-            client_repo_path = self.prepare_client_repository(client)
-            branches = self.git_service.get_cached_branches(client_repo_path)
+
+            report("Preparing repository cache...")
+
+            client_repo_path = self.prepare_client_repository(
+                client
+            )
+
+            branches = self.git_service.get_cached_branches(
+                client_repo_path
+            )
 
             if not branches:
+
                 return [
                     ScanResult(
                         client_name=client.name,
@@ -249,8 +272,16 @@ class TrackerService:
                     )
                 ]
 
-            for branch in branches:
-                print(f"  Scanning branch: {branch}")
+            total_branches = len(branches)
+
+            for index, branch in enumerate(
+                branches, start=1
+            ):
+
+                report(
+                    f"Branch {index}/{total_branches}: "
+                    f"{branch}"
+                )
 
                 branch_results = self.scan_client_branch(
                     client=client,
@@ -260,8 +291,11 @@ class TrackerService:
                     tracked_branch=tracked_branch,
                     tracked_repo_path=tracked_repo_path,
                 )
+
                 results.extend(branch_results)
+
         except (GitServiceError, OSError) as error:
+
             results.append(
                 ScanResult(
                     client_name=client.name,
@@ -272,30 +306,94 @@ class TrackerService:
                     message=str(error),
                 )
             )
+
         return results
 
-    def scan_all_clients(self, clients: list[Repository], tracked: Repository, tracked_branch: str, tracked_repo_path: Path,) -> list[ScanResult]:
-        enabled_clients = [ client for client in clients if client.enabled]
+
+    
+    def scan_all_clients(
+        self,
+        clients: list[Repository],
+        tracked: Repository,
+        tracked_branch: str,
+        tracked_repo_path: Path,
+        on_progress: ProgressCallback | None = None,
+    ) -> list[ScanResult]:
+
+        enabled_clients = [
+            client for client in clients
+            if client.enabled
+        ]
 
         results = []
-
-        # Validate the selected tracked branch before scanning.
-        self.git_service.get_cached_commit(tracked_repo_path, tracked_branch,)
-
         total_clients = len(enabled_clients)
 
-        for index, client in enumerate(enabled_clients, start=1):
-            print(
-                f"\n[{index}/{total_clients}] "
-                f"Scanning client: {client.name}"
+        self.git_service.get_cached_commit(
+            tracked_repo_path,
+            tracked_branch,
+        )
+
+        def report(completed: int, message: str):
+
+            if on_progress:
+
+                on_progress(
+                    completed,
+                    total_clients,
+                    message,
+                )
+
+        for index, client in enumerate(
+            enabled_clients, start=1
+        ):
+
+            prefix = (
+                f"[{index}/{total_clients}] "
+                f"{client.name}"
             )
-            client_results = self.scan_client(client=client, tracked=tracked, tracked_branch=tracked_branch, tracked_repo_path=tracked_repo_path)
+
+            report(index - 1, f"{prefix}: Starting scan")
+
+            client_results = self.scan_client(
+                client=client,
+                tracked=tracked,
+                tracked_branch=tracked_branch,
+                tracked_repo_path=tracked_repo_path,
+                on_progress=lambda message: report(
+                    index - 1,
+                    f"{prefix}: {message}",
+                ),
+            )
+
             results.extend(client_results)
+
+            report(index, f"{prefix}: Completed")
+
+        report(total_clients, "Scan completed.")
+
         return results
 
+
     @staticmethod
-    def get_summary(results: list[ScanResult]) -> dict[str, int]:
-        status_counts = Counter(result.status for result in results)
+    def filter_results(results: list[ScanResult], statuses: list[ScanStatus] | None = None) -> list[ScanResult]:
+        if statuses is None:
+            return results
+
+        allowed_statuses = set(statuses)
+
+        return [
+            result for result in results
+            if result.status in allowed_statuses
+        ]
+
+    @staticmethod
+    def get_summary(
+        results: list[ScanResult],
+    ) -> dict[str, int]:
+
+        status_counts = Counter(
+            result.status for result in results
+        )
 
         return {
             "total_results": len(results),
@@ -306,7 +404,11 @@ class TrackerService:
         }
 
     @staticmethod
-    def filter_results(results: list[ScanResult], statuses: list[ScanStatus] | None = None) -> list[ScanResult]:
+    def filter_results(
+        results: list[ScanResult],
+        statuses: list[ScanStatus] | None = None,
+    ) -> list[ScanResult]:
+
         if statuses is None:
             return results
 

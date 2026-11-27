@@ -48,6 +48,9 @@ class MainWindow:
         self.results: list[ScanResult] = []
         self.displayed_results: list[ScanResult] = []
 
+        self.sort_column = None
+        self.sort_reverse = False
+
         self.busy = False
         self.task_queue = Queue()
 
@@ -65,6 +68,12 @@ class MainWindow:
         )
 
         self.status_var = tk.StringVar(
+            value="Ready"
+        )
+
+        self.progress_var = tk.DoubleVar(value=0)
+
+        self.progress_text_var = tk.StringVar(
             value="Ready"
         )
 
@@ -397,11 +406,17 @@ class MainWindow:
             ("status", "Status", 170),
         ]
 
+        self.column_titles = {
+            column: title
+            for column, title, _ in headings
+}
+
         for column, title, width in headings:
 
             self.tree.heading(
                 column,
                 text=title,
+                command=lambda col=column: self._sort_table(col),
             )
 
             self.tree.column(
@@ -545,6 +560,7 @@ class MainWindow:
             "Select a result to view its details."
         )
 
+    
     def _build_status_bar(self, parent):
 
         frame = ttk.Frame(parent)
@@ -553,15 +569,36 @@ class MainWindow:
         ttk.Label(
             frame,
             textvariable=self.status_var,
-        ).pack(side=tk.LEFT)
-
-        self.progress_bar = ttk.Progressbar(
-            frame,
-            mode="indeterminate",
-            length=200,
+            wraplength=950,
+        ).pack(
+            anchor=tk.W,
+            pady=(0, 5),
         )
 
-        self.progress_bar.pack(side=tk.RIGHT)
+        progress_frame = ttk.Frame(frame)
+        progress_frame.pack(fill=tk.X)
+
+        self.progress_bar = ttk.Progressbar(
+            progress_frame,
+            mode="determinate",
+            variable=self.progress_var,
+            maximum=100,
+        )
+
+        self.progress_bar.pack(
+            side=tk.LEFT,
+            fill=tk.X,
+            expand=True,
+            padx=(0, 10),
+        )
+
+        ttk.Label(
+            progress_frame,
+            textvariable=self.progress_text_var,
+            width=30,
+            anchor=tk.E,
+        ).pack(side=tk.RIGHT)
+
 
     # ==========================================
     # CONFIGURATION
@@ -740,12 +777,19 @@ class MainWindow:
             ),
         )
 
+    
     def _scan_worker(
         self,
         repository,
         branch,
         clients,
     ):
+
+        self.task_queue.put((
+            "progress",
+            "scan",
+            (0, len(clients), "Preparing tracked repository..."),
+        ))
 
         tracked_repo_path = (
             self.tracker_service.prepare_tracked_repository(
@@ -758,19 +802,30 @@ class MainWindow:
             branch,
         )
 
+        def on_progress(completed, total, message):
+
+            self.task_queue.put((
+                "progress",
+                "scan",
+                (completed, total, message),
+            ))
+
         results = self.tracker_service.scan_all_clients(
             clients=clients,
             tracked=repository,
             tracked_branch=branch,
             tracked_repo_path=tracked_repo_path,
+            on_progress=on_progress,
         )
 
         return latest_commit, results
+
 
     # ==========================================
     # BACKGROUND TASKS
     # ==========================================
 
+    
     def _start_task(
         self,
         task_name,
@@ -782,9 +837,24 @@ class MainWindow:
         self.busy = True
 
         self.status_var.set(status)
+        self.progress_var.set(0)
+        self.progress_text_var.set("Starting...")
+
         self._update_controls()
 
-        self.progress_bar.start(10)
+        if task_name == "scan":
+
+            self.progress_bar.configure(
+                mode="determinate"
+            )
+
+        else:
+
+            self.progress_bar.configure(
+                mode="indeterminate"
+            )
+
+            self.progress_bar.start(10)
 
         def worker():
 
@@ -807,6 +877,7 @@ class MainWindow:
             daemon=True,
         ).start()
 
+    
     def _process_queue(self):
 
         try:
@@ -817,10 +888,42 @@ class MainWindow:
                     self.task_queue.get_nowait()
                 )
 
+                # Progress messages do not finish a task.
+
+                if status == "progress":
+
+                    completed, total, message = payload
+
+                    percentage = (
+                        completed / total * 100
+                        if total
+                        else 100
+                    )
+
+                    self.progress_var.set(percentage)
+
+                    self.progress_text_var.set(
+                        f"{completed}/{total} clients "
+                        f"({percentage:.0f}%)"
+                    )
+
+                    self.status_var.set(message)
+
+                    continue
+
+                # Success and error messages finish a task.
+
                 self.busy = False
                 self.progress_bar.stop()
 
+                self.progress_bar.configure(
+                    mode="determinate"
+                )
+
                 if status == "error":
+
+                    self.progress_var.set(0)
+                    self.progress_text_var.set("Failed")
 
                     self.status_var.set(
                         f"Operation failed: {task_name}"
@@ -835,6 +938,7 @@ class MainWindow:
                     messagebox.showerror(
                         "Operation failed",
                         payload,
+                        parent=self.root,
                     )
 
                 elif task_name == "branches":
@@ -856,6 +960,9 @@ class MainWindow:
                         f"Loaded {len(branch_names)} branches."
                     )
 
+                    self.progress_var.set(100)
+                    self.progress_text_var.set("Ready")
+
                 elif task_name == "scan":
 
                     latest_commit, results = payload
@@ -872,10 +979,24 @@ class MainWindow:
                     self._update_statistics()
                     self._populate_table()
 
+                    summary = self.tracker_service.get_summary(
+                        self.results
+                    )
+
+                    error_count = summary.get("ERROR", 0)
+
+                    self.progress_var.set(100)
+
+                    self.progress_text_var.set(
+                        f"{len(self.clients)}/{len(self.clients)} "
+                        f"clients (100%)"
+                    )
+
                     self.status_var.set(
                         f"Scan completed. "
                         f"{len(self.clients)} clients, "
-                        f"{len(self.results)} results."
+                        f"{len(self.results)} results, "
+                        f"{error_count} errors."
                     )
 
                 self._update_controls()
@@ -889,6 +1010,7 @@ class MainWindow:
                 100,
                 self._process_queue,
             )
+
 
     def _update_controls(self):
 
@@ -969,6 +1091,10 @@ class MainWindow:
                 result
                 for result in self.results
                 if result.submodule_path is not None
+                or result.status in (
+                    ScanStatus.ERROR,
+                    ScanStatus.UNKNOWN,
+                )
             ]
 
         return self.tracker_service.filter_results(
@@ -1067,6 +1193,7 @@ class MainWindow:
         )
 
         self._set_details(details)
+        self._apply_table_sort()
 
     def _set_details(self, text):
 
@@ -1087,6 +1214,87 @@ class MainWindow:
         self.details_text.configure(
             state=tk.DISABLED
         )
+
+
+    def _sort_table(self, column):
+
+        if self.sort_column == column:
+
+            self.sort_reverse = not self.sort_reverse
+
+        else:
+
+            self.sort_column = column
+
+            self.sort_reverse = column in (
+                "ahead",
+                "behind",
+            )
+
+        self._apply_table_sort()
+
+    def _apply_table_sort(self):
+
+        if not self.sort_column:
+            return
+
+        column = self.sort_column
+
+        attributes = {
+            "client": "client_name",
+            "client_branch": "client_branch",
+            "submodule_branch": "submodule_branch",
+            "pinned": "pinned_commit",
+            "latest": "latest_commit",
+            "ahead": "commits_ahead",
+            "behind": "commits_behind",
+            "status": "status",
+        }
+
+        attribute = attributes[column]
+
+        def get_value(item):
+
+            result = self.displayed_results[int(item)]
+            value = getattr(result, attribute)
+
+            if isinstance(value, ScanStatus):
+                value = value.value
+
+            if isinstance(value, str):
+                value = value.lower()
+
+            return value
+
+        items = list(self.tree.get_children(""))
+
+        known = [
+            item for item in items
+            if get_value(item) is not None
+        ]
+
+        unknown = [
+            item for item in items
+            if get_value(item) is None
+        ]
+
+        known.sort(
+            key=get_value,
+            reverse=self.sort_reverse,
+        )
+
+        for index, item in enumerate(known + unknown):
+
+            self.tree.move(item, "", index)
+
+        for col, title in self.column_titles.items():
+
+            if col == column:
+
+                arrow = " ▼" if self.sort_reverse else " ▲"
+                title += arrow
+
+            self.tree.heading(col, text=title)
 
     # ==========================================
     # APPLICATION CLOSE
