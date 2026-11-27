@@ -1,7 +1,7 @@
 
 from pathlib import Path
 
-from models.scan_result import ScanResult
+from models.scan_result import ScanResult, ScanStatus
 from services.excel_service import ExcelService
 from services.git_service import GitService, GitServiceError
 from services.tracker_service import TrackerService
@@ -12,10 +12,7 @@ CONFIG_FILE = BASE_DIR / "config" / "repositories.xlsx"
 CACHE_DIR = BASE_DIR / "cache"
 
 
-def select_option(
-    title: str,
-    options: list[str],
-) -> int:
+def select_option(title: str, options: list[str]) -> int:
 
     print(f"\n{title}")
     print("-" * 70)
@@ -38,36 +35,57 @@ def select_option(
         print("Invalid option. Please try again.")
 
 
-def print_results(results: list[ScanResult]):
+def print_summary(summary: dict[str, int]):
 
-    print("\nSCAN RESULTS")
+    print("\nSCAN SUMMARY")
     print("=" * 70)
 
-    for result in results:
+    print(f"Total results: {summary['total_results']}")
+    print("-" * 70)
 
-        print(f"Client: {result.client_name}")
-        print(f"Client branch: {result.client_branch}")
-        print(f"Tracked repository: {result.tracked_name}")
-        print(f"Tracked branch: {result.tracked_branch}")
+    for status in ScanStatus:
 
-        print(
-            f"Submodule path: "
-            f"{result.submodule_path or '-'}"
+        count = summary.get(status.value, 0)
+
+        print(f"{status.value:<20} {count:>5}")
+
+    print("=" * 70)
+
+
+def print_results(results: list[ScanResult]):
+
+    if not results:
+        print("\nNo results to display.")
+        return
+
+    print("\nSCAN RESULTS")
+    print("=" * 116)
+
+    print(
+        f"{'#':<4}"
+        f"{'Client':<24}"
+        f"{'Branch':<20}"
+        f"{'Pinned':<10}"
+        f"{'Latest':<10}"
+        f"{'Ahead':>7}"
+        f"{'Behind':>8}  "
+        f"{'Status':<20}"
+    )
+
+    print("-" * 116)
+
+    for index, result in enumerate(results, start=1):
+
+        pinned = (
+            result.pinned_commit[:7]
+            if result.pinned_commit
+            else "-"
         )
 
-        print(
-            f"Submodule branch: "
-            f"{result.submodule_branch or 'Not specified'}"
-        )
-
-        print(
-            f"Latest commit: "
-            f"{result.latest_commit or '-'}"
-        )
-
-        print(
-            f"Pinned commit: "
-            f"{result.pinned_commit or '-'}"
+        latest = (
+            result.latest_commit[:7]
+            if result.latest_commit
+            else "-"
         )
 
         ahead = (
@@ -82,12 +100,160 @@ def print_results(results: list[ScanResult]):
             else "-"
         )
 
-        print(f"Commits ahead: {ahead}")
-        print(f"Commits behind: {behind}")
-        print(f"Status: {result.status.value}")
-        print(f"Message: {result.message}")
+        print(
+            f"{index:<4}"
+            f"{result.client_name[:23]:<24}"
+            f"{result.client_branch[:19]:<20}"
+            f"{pinned:<10}"
+            f"{latest:<10}"
+            f"{str(ahead):>7}"
+            f"{str(behind):>8}  "
+            f"{result.status.value:<20}"
+        )
 
-        print("-" * 70)
+    print("=" * 116)
+    print(f"Displayed results: {len(results)}")
+
+
+def print_result_details(result: ScanResult):
+
+    print("\nRESULT DETAILS")
+    print("=" * 70)
+
+    print(f"Client: {result.client_name}")
+    print(f"Client branch: {result.client_branch}")
+    print(f"Tracked repository: {result.tracked_name}")
+    print(f"Tracked branch: {result.tracked_branch}")
+    print(f"Submodule path: {result.submodule_path or '-'}")
+    print(f"Submodule branch: {result.submodule_branch or '-'}")
+    print(f"Pinned commit: {result.pinned_commit or '-'}")
+    print(f"Latest commit: {result.latest_commit or '-'}")
+    print(f"Commits ahead: {result.commits_ahead}")
+    print(f"Commits behind: {result.commits_behind}")
+    print(f"Status: {result.status.value}")
+    print(f"Message: {result.message}")
+
+    print("=" * 70)
+
+
+def results_menu(
+    tracker_service: TrackerService,
+    results: list[ScanResult],
+):
+
+    displayed_results = results
+
+    print_summary(tracker_service.get_summary(results))
+    print_results(displayed_results)
+
+    while True:
+
+        option = select_option(
+            "RESULTS MENU",
+            [
+                "Show all results",
+                "Show matching submodules",
+                "Show behind",
+                "Show up to date",
+                "Show ahead or diverged",
+                "Show different branches",
+                "Show unknown or errors",
+                "Inspect result details",
+                "Show summary",
+                "Exit",
+            ],
+        )
+
+        if option == 0:
+
+            displayed_results = results
+
+        elif option == 1:
+
+            displayed_results = [
+                result for result in results
+                if result.submodule_path is not None
+            ]
+
+        elif option == 2:
+
+            displayed_results = tracker_service.filter_results(
+                results,
+                [ScanStatus.BEHIND],
+            )
+
+        elif option == 3:
+
+            displayed_results = tracker_service.filter_results(
+                results,
+                [ScanStatus.UP_TO_DATE],
+            )
+
+        elif option == 4:
+
+            displayed_results = tracker_service.filter_results(
+                results,
+                [
+                    ScanStatus.AHEAD,
+                    ScanStatus.DIVERGED,
+                ],
+            )
+
+        elif option == 5:
+
+            displayed_results = tracker_service.filter_results(
+                results,
+                [ScanStatus.DIFFERENT_BRANCH],
+            )
+
+        elif option == 6:
+
+            displayed_results = tracker_service.filter_results(
+                results,
+                [
+                    ScanStatus.UNKNOWN,
+                    ScanStatus.ERROR,
+                ],
+            )
+
+        elif option == 7:
+
+            if not displayed_results:
+                print("No displayed results to inspect.")
+                continue
+
+            try:
+
+                index = int(
+                    input("\nEnter result number: ")
+                ) - 1
+
+                if not 0 <= index < len(displayed_results):
+                    print("Invalid result number.")
+                    continue
+
+                print_result_details(
+                    displayed_results[index]
+                )
+
+            except ValueError:
+                print("Invalid result number.")
+
+            continue
+
+        elif option == 8:
+
+            print_summary(
+                tracker_service.get_summary(results)
+            )
+
+            continue
+
+        elif option == 9:
+
+            break
+
+        print_results(displayed_results)
 
 
 def main():
@@ -125,96 +291,74 @@ def main():
             print("No enabled tracked repositories.")
             return
 
+        print(f"Enabled clients: {len(clients)}")
+        print(f"Enabled tracked repositories: {len(tracked)}")
+
         # Select tracked repository.
 
-        tracked_index = select_option(
+        repository_index = select_option(
             "SELECT TRACKED REPOSITORY",
             [repository.name for repository in tracked],
         )
 
-        tracked_repository = tracked[tracked_index]
+        tracked_repository = tracked[repository_index]
 
-        # Prepare tracked repository.
+        # Prepare tracked repository cache.
 
         print("\nPreparing tracked repository...")
 
         tracked_repo_path = (
             tracker_service.prepare_tracked_repository(
-                tracked_repository,
+                tracked_repository
             )
         )
 
-        tracked_branches = git_service.get_cached_branches(
-            tracked_repo_path,
+        branches = git_service.get_cached_branches(
+            tracked_repo_path
         )
 
-        if not tracked_branches:
+        if not branches:
             print("No tracked branches found.")
             return
 
-        tracked_branch_names = list(tracked_branches)
+        branch_names = list(branches)
 
-        tracked_branch_index = select_option(
+        # Select tracked branch.
+
+        branch_index = select_option(
             "SELECT TRACKED BRANCH",
-            tracked_branch_names,
+            branch_names,
         )
 
-        tracked_branch = tracked_branch_names[
-            tracked_branch_index
-        ]
+        tracked_branch = branch_names[branch_index]
+        latest_commit = branches[tracked_branch]
 
-        # Select client repository.
+        print("\nSCAN CONFIGURATION")
+        print("=" * 70)
+        print(f"Tracked repository: {tracked_repository.name}")
+        print(f"Tracked branch: {tracked_branch}")
+        print(f"Latest commit: {latest_commit}")
+        print(f"Clients to scan: {len(clients)}")
 
-        client_index = select_option(
-            "SELECT CLIENT REPOSITORY",
-            [repository.name for repository in clients],
-        )
+        # Scan all clients.
 
-        client_repository = clients[client_index]
+        print("\nStarting scan...")
 
-        # Prepare client repository.
-
-        print("\nPreparing client repository...")
-
-        client_repo_path = (
-            tracker_service.prepare_client_repository(
-                client_repository,
-            )
-        )
-
-        client_branches = git_service.get_cached_branches(
-            client_repo_path,
-        )
-
-        if not client_branches:
-            print("No client branches found.")
-            return
-
-        client_branch_names = list(client_branches)
-
-        client_branch_index = select_option(
-            "SELECT CLIENT BRANCH",
-            client_branch_names,
-        )
-
-        client_branch = client_branch_names[
-            client_branch_index
-        ]
-
-        # Scan and compare.
-
-        print("\nScanning repository...")
-
-        results = tracker_service.scan_client_branch(
-            client=client_repository,
-            client_branch=client_branch,
-            client_repo_path=client_repo_path,
+        results = tracker_service.scan_all_clients(
+            clients=clients,
             tracked=tracked_repository,
             tracked_branch=tracked_branch,
             tracked_repo_path=tracked_repo_path,
         )
 
-        print_results(results)
+        print("\nScan completed.")
+
+        # Display results and filters.
+
+        results_menu(
+            tracker_service,
+            results,
+        )
 
     except GitServiceError as error:
         print(f"\nGit error: {error}")
