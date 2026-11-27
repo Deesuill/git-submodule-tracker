@@ -242,3 +242,66 @@ class GitService:
                 matching.append(submodule)
         return matching
 
+    def prepare_tracked_repository(self, ssh_url: str, cache_dir: str | Path) -> Path:
+        repo_path = self.get_cache_path(ssh_url, cache_dir).resolve()
+
+        if not repo_path.exists():
+            repo_path.parent.mkdir(parents=True, exist_ok=True)
+
+            print(f"Creating tracked cache: {repo_path.name}")
+
+            self._run_git([
+                "clone",
+                "--bare",
+                "--filter=blob:none",
+                "--no-tags",
+                "--",
+                ssh_url,
+                str(repo_path),
+            ])
+        else:
+            print(f"Updating tracked cache: {repo_path.name}")
+
+            self._run_git([
+                "-C", str(repo_path),
+                "fetch",
+                "--prune",
+                "--filter=blob:none",
+                "--no-tags",
+                "--no-recurse-submodules",
+                "origin",
+                "+refs/heads/*:refs/heads/*",
+            ])
+        return repo_path
+
+    def get_cached_commit(self, repo_path: str | Path, branch: str,) -> str:
+        return self._run_git([
+            "-C", str(repo_path),
+            "rev-parse",
+            "--verify",
+            f"refs/heads/{branch}^{{commit}}",
+        ])
+
+    def commit_exists(self, repo_path: str | Path, commit_hash: str,) -> bool:
+        try:
+            object_type = self._run_git([
+                "-C", str(repo_path),
+                "cat-file",
+                "-t",
+                commit_hash,
+            ])
+            return object_type == "commit"
+        except GitServiceError:
+            return False
+
+    def compare_commits(self, repo_path: str | Path, pinned_commit: str, latest_commit: str,) -> tuple[int, int]:
+        output = self._run_git([
+            "-C", str(repo_path),
+            "rev-list",
+            "--left-right",
+            "--count",
+            f"{pinned_commit}...{latest_commit}",
+        ])
+
+        ahead, behind = map(int, output.split())
+        return ahead, behind

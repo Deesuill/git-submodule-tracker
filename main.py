@@ -1,16 +1,21 @@
 
 from pathlib import Path
 
+from models.scan_result import ScanResult
 from services.excel_service import ExcelService
 from services.git_service import GitService, GitServiceError
+from services.tracker_service import TrackerService
 
 
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_FILE = BASE_DIR / "config" / "repositories.xlsx"
-CLIENT_CACHE = BASE_DIR / "cache" / "clients"
+CACHE_DIR = BASE_DIR / "cache"
 
 
-def select_option(title: str, options: list[str]) -> int:
+def select_option(
+    title: str,
+    options: list[str],
+) -> int:
 
     print(f"\n{title}")
     print("-" * 70)
@@ -19,7 +24,9 @@ def select_option(title: str, options: list[str]) -> int:
         print(f"{index}. {option}")
 
     while True:
+
         try:
+
             selected = int(input("\nSelect option: "))
 
             if 1 <= selected <= len(options):
@@ -31,6 +38,58 @@ def select_option(title: str, options: list[str]) -> int:
         print("Invalid option. Please try again.")
 
 
+def print_results(results: list[ScanResult]):
+
+    print("\nSCAN RESULTS")
+    print("=" * 70)
+
+    for result in results:
+
+        print(f"Client: {result.client_name}")
+        print(f"Client branch: {result.client_branch}")
+        print(f"Tracked repository: {result.tracked_name}")
+        print(f"Tracked branch: {result.tracked_branch}")
+
+        print(
+            f"Submodule path: "
+            f"{result.submodule_path or '-'}"
+        )
+
+        print(
+            f"Submodule branch: "
+            f"{result.submodule_branch or 'Not specified'}"
+        )
+
+        print(
+            f"Latest commit: "
+            f"{result.latest_commit or '-'}"
+        )
+
+        print(
+            f"Pinned commit: "
+            f"{result.pinned_commit or '-'}"
+        )
+
+        ahead = (
+            result.commits_ahead
+            if result.commits_ahead is not None
+            else "-"
+        )
+
+        behind = (
+            result.commits_behind
+            if result.commits_behind is not None
+            else "-"
+        )
+
+        print(f"Commits ahead: {ahead}")
+        print(f"Commits behind: {behind}")
+        print(f"Status: {result.status.value}")
+        print(f"Message: {result.message}")
+
+        print("-" * 70)
+
+
 def main():
 
     print("Git Submodule Tracker")
@@ -40,6 +99,11 @@ def main():
 
         excel_service = ExcelService(CONFIG_FILE)
         git_service = GitService(timeout=300)
+
+        tracker_service = TrackerService(
+            git_service,
+            CACHE_DIR,
+        )
 
         clients = [
             repository
@@ -61,7 +125,7 @@ def main():
             print("No enabled tracked repositories.")
             return
 
-        # Select tracked repository
+        # Select tracked repository.
 
         tracked_index = select_option(
             "SELECT TRACKED REPOSITORY",
@@ -70,8 +134,18 @@ def main():
 
         tracked_repository = tracked[tracked_index]
 
-        tracked_branches = git_service.get_remote_branches(
-            tracked_repository.ssh_url
+        # Prepare tracked repository.
+
+        print("\nPreparing tracked repository...")
+
+        tracked_repo_path = (
+            tracker_service.prepare_tracked_repository(
+                tracked_repository,
+            )
+        )
+
+        tracked_branches = git_service.get_cached_branches(
+            tracked_repo_path,
         )
 
         if not tracked_branches:
@@ -89,7 +163,7 @@ def main():
             tracked_branch_index
         ]
 
-        # Select client repository
+        # Select client repository.
 
         client_index = select_option(
             "SELECT CLIENT REPOSITORY",
@@ -98,19 +172,18 @@ def main():
 
         client_repository = clients[client_index]
 
-        # Prepare client cache
+        # Prepare client repository.
 
         print("\nPreparing client repository...")
 
-        repo_path = git_service.prepare_client_repository(
-            client_repository.ssh_url,
-            CLIENT_CACHE,
+        client_repo_path = (
+            tracker_service.prepare_client_repository(
+                client_repository,
+            )
         )
 
-        # Select client branch
-
         client_branches = git_service.get_cached_branches(
-            repo_path
+            client_repo_path,
         )
 
         if not client_branches:
@@ -128,65 +201,20 @@ def main():
             client_branch_index
         ]
 
-        # Detect matching submodules
+        # Scan and compare.
 
-        print("\nSearching for matching submodules...")
+        print("\nScanning repository...")
 
-        matches = git_service.find_matching_submodules(
-            repo_path=repo_path,
-            client_url=client_repository.ssh_url,
-            branch=client_branch,
-            tracked_url=tracked_repository.ssh_url,
+        results = tracker_service.scan_client_branch(
+            client=client_repository,
+            client_branch=client_branch,
+            client_repo_path=client_repo_path,
+            tracked=tracked_repository,
+            tracked_branch=tracked_branch,
+            tracked_repo_path=tracked_repo_path,
         )
 
-        latest_commit = git_service.get_latest_commit(
-            tracked_repository.ssh_url,
-            tracked_branch,
-        )
-
-        # Display results
-
-        print("\nSCAN RESULTS")
-        print("=" * 70)
-
-        print(f"Client: {client_repository.name}")
-        print(f"Client branch: {client_branch}")
-        print(f"Tracked repository: {tracked_repository.name}")
-        print(f"Tracked branch: {tracked_branch}")
-        print(f"Latest commit: {latest_commit}")
-
-        if not matches:
-            print("\nNo matching submodules found.")
-            return
-
-        print(f"\nMatching submodules: {len(matches)}")
-
-        for submodule in matches:
-
-            print("-" * 70)
-
-            print(f"Name: {submodule.name}")
-            print(f"Path: {submodule.path}")
-            print(f"URL: {submodule.url}")
-            print(
-                f"Configured branch: "
-                f"{submodule.branch or 'Not specified'}"
-            )
-            print(
-                f"Pinned commit: "
-                f"{submodule.commit_hash or 'Not found'}"
-            )
-
-            if not submodule.commit_hash:
-                status = "UNKNOWN"
-
-            elif submodule.commit_hash == latest_commit:
-                status = "UP TO DATE"
-
-            else:
-                status = "DIFFERENT COMMIT"
-
-            print(f"Status: {status}")
+        print_results(results)
 
     except GitServiceError as error:
         print(f"\nGit error: {error}")
